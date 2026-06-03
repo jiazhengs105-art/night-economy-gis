@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>城市夜经济脉搏 - V0.1 PoC</title>
+  
+  <script src="https://unpkg.com/maplibre-gl@3.x/dist/maplibre-gl.js"></script>
+  <link href="https://unpkg.com/maplibre-gl@3.x/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/deck.gl@8.9.33/dist.min.js"></script>
+  
+  <style>
+    body { margin: 0; padding: 0; overflow: hidden; background-color: #111; }
+    #map-container { width: 100vw; height: 100vh; }
+    /* 简单的标题 UI */
+    #ui-panel {
+      position: absolute; top: 20px; left: 20px; z-index: 100;
+      background: rgba(20, 20, 20, 0.85); color: #fff;
+      padding: 15px 25px; border-radius: 8px; font-family: sans-serif;
+      border: 1px solid #333; box-shadow: 0 4px 15px rgba(0,0,0,0.5);
+    }
+    h1 { margin: 0 0 10px 0; font-size: 1.2rem; font-weight: 600; color: #ffab40; }
+    p { margin: 0; font-size: 0.9rem; color: #aaa; }
+  </style>
+</head>
+<body>
+
+  <div id="ui-panel">
+    <h1>城市夜经济脉搏</h1>
+    <p>3D 热力图纸面跑通测试 (按住 Ctrl 拖动鼠标旋转视角)</p >
+  </div>
+
+  <div id="map-container"></div>
+
+  <script>
+    window.mapboxgl=maplibregl;
+    // 1. 伪造核心数据 (Mock Data)
+    // 我们围绕上海市中心（经度 121.47, 纬度 31.23）随机生成 500个带权重的打卡坐标
+    const mockData = [];
+    for (let i = 0; i < 500; i++) {
+      mockData.push({
+        // 用简单的随机数模拟点位的离散分布
+        coordinates: [
+          121.47 + (Math.random() - 0.5) * 0.1, 
+          31.23 + (Math.random() - 0.5) * 0.1  
+        ],
+        // 模拟打卡热度/消费金额权重 (1-10)
+        weight: Math.floor(Math.random() * 10) + 1 
+      });
+    }
+
+    // 2. 配置 Deck.gl 的 3D 蜂窝图层 (HexagonLayer)
+    const hexagonLayer = new deck.HexagonLayer({
+      id: 'night-economy-heatmap',
+      data: mockData,
+      pickable: true,            // 允许鼠标悬浮拾取
+      extruded: true,            // 开启 3D 立体拉伸
+      radius: 50,               // 蜂窝网格的半径（米）
+      elevationScale: 30,        // 柱子高度的放大倍数
+      getPosition: d => d.coordinates,
+      getElevationWeight: d => d.weight,
+      // 夜经济风格配色：从暗蓝过渡到高亮橙红（烟火气）
+      colorRange: [
+        [1, 152, 189],   // 偏冷区
+        [73, 227, 206],
+        [216, 254, 181],
+        [254, 237, 177],
+        [254, 173, 84],
+        [209, 55, 78]    // 最热区
+      ],
+      // 鼠标悬浮时的提示逻辑
+      onHover: ({object, x, y}) => {
+        const el = document.getElementById('tooltip');
+        if (object) {
+          el.innerHTML = `🔥 当前区域包含 ${object.points.length} 个活跃打卡点`;
+          el.style.display = 'block';
+          el.style.left = x + 'px';
+          el.style.top = y + 'px';
+        } else {
+          el.style.display = 'none';
+        }
+      }
+    });
+
+    // 3. 挂载 DeckGL 和暗黑底图
+    new deck.DeckGL({
+      container: 'map-container',
+      // 使用 Carto 提供的免费暗色底图，极客感拉满，且无需 API Key
+      mapStyle: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      initialViewState: {
+        longitude: 121.47,
+        latitude: 31.23,
+        zoom: 12.5,
+        pitch: 45,    // 摄像机倾斜角 45 度，凸显 3D 效果
+        bearing: -15  // 地图旋转角度
+      },
+      controller: {
+        dragRotate: true,
+        scrollZoom: true,
+        DragPan: true
+        },
+      layers: [hexagonLayer]
+    });
+
+    // 创建一个隐形的 Tooltip 元素用于渲染悬浮提示
+    const tooltip = document.createElement('div');
+    tooltip.id = 'tooltip';
+    tooltip.style.position = 'absolute';
+    tooltip.style.zIndex = '1000';
+    tooltip.style.pointerEvents = 'none';
+    tooltip.style.background = 'rgba(0,0,0,0.8)';
+    tooltip.style.color = '#fff';
+    tooltip.style.padding = '8px 12px';
+    tooltip.style.borderRadius = '4px';
+    tooltip.style.fontSize = '12px';
+    tooltip.style.display = 'none';
+    document.body.appendChild(tooltip);
+  </script>
+</body>
+</html>
