@@ -21,7 +21,7 @@ if sys.platform == "win32":
 # ─── 数据库连接配置 ───────────────────────────────────────────
 DB_CONFIG = {
     "host": "localhost",
-    "port": 5432,
+    "port": 5433,
     "user": "postgres",
     "password": "123456",
     "database": "postgres",
@@ -57,27 +57,69 @@ app = FastAPI(
 )
 
 
+# ─── 辅助函数 ────────────────────────────────────────────────
+def _row_to_feature(row) -> dict[str, Any]:
+    """将数据库行转为 GeoJSON Feature"""
+    geom = row["geojson"]
+    if isinstance(geom, str):
+        geom = json.loads(geom)
+    return {
+        "type": "Feature",
+        "geometry": geom,
+        "properties": {
+            "id": row["id"],
+            "platform": row["platform"],
+            "content": row["content"],
+            "weight": row["weight"],
+            "post_time": row["post_time"].isoformat() if row["post_time"] else None,
+        },
+    }
+
+
 # ─── API 路由 ────────────────────────────────────────────────
 @app.get("/api/checkins")
-async def get_checkins():
+async def get_checkins(hour: int | None = None, limit: int = 100, offset: int = 0):
     """
-    查询所有社交媒体打卡记录。
-    返回包含空间坐标 WKT 的 JSON 数组。
+    查询打卡记录，支持按小时筛选（0-23，北京时间）。
+    参数：
+      hour  — 筛选指定小时的记录（18=晚上6点, 22=晚上10点）
+      limit — 分页大小（默认100，最大1000）
+      offset— 分页偏移
     """
     if pool is None:
         return {"error": "数据库连接池未初始化"}
 
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT id, platform, content, weight, post_time,
-                   ST_AsText(geom) AS geom_wkt
-            FROM social_checkins
-            ORDER BY id
-            """
-        )
+    limit = min(limit, 1000)
 
-    # 将 asyncpg.Record 列表转为 JSON 友好的 dict 列表
+    async with pool.acquire() as conn:
+        if hour is not None:
+            rows = await conn.fetch(
+                """
+                SELECT id, platform, content, weight, post_time,
+                       ST_AsText(geom) AS geom_wkt
+                FROM social_checkins
+                WHERE EXTRACT(HOUR FROM post_time AT TIME ZONE 'Asia/Shanghai') = $1
+                ORDER BY id
+                LIMIT $2 OFFSET $3
+                """, hour, limit, offset,
+            )
+            total = await conn.fetchval(
+                "SELECT count(*) FROM social_checkins "
+                "WHERE EXTRACT(HOUR FROM post_time AT TIME ZONE 'Asia/Shanghai') = $1",
+                hour,
+            )
+        else:
+            rows = await conn.fetch(
+                """
+                SELECT id, platform, content, weight, post_time,
+                       ST_AsText(geom) AS geom_wkt
+                FROM social_checkins
+                ORDER BY id
+                LIMIT $1 OFFSET $2
+                """, limit, offset,
+            )
+            total = await conn.fetchval("SELECT count(*) FROM social_checkins")
+
     results: list[dict[str, Any]] = []
     for row in rows:
         results.append({
@@ -89,7 +131,29 @@ async def get_checkins():
             "geom_wkt": row["geom_wkt"],
         })
 
-    return results
+    return {"total": total, "limit": limit, "offset": offset, "data": results}
+
+
+@app.get("/api/checkins/stats")
+async def get_checkins_stats():
+    """
+    返回每小时打卡量统计，用于前端时间轴图表。
+    """
+    if pool is None:
+        return {"error": "数据库连接池未初始化"}
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT EXTRACT(HOUR FROM post_time AT TIME ZONE 'Asia/Shanghai')::int AS hour,
+                   count(*)::int AS cnt,
+                   sum(weight)::int AS total_weight,
+                   round(avg(weight), 2) AS avg_weight
+            FROM social_checkins
+            GROUP BY hour
+            ORDER BY hour
+        """)
+
+    return [dict(row) for row in rows]
 
 
 # ─── 首页：Deck.gl 3D 热力图 ─────────────────────────────────────
@@ -222,40 +286,91 @@ async def index():
 
 # ─── GeoJSON 接口（地图用） ────────────────────────────────────
 @app.get("/api/checkins-geojson")
-async def get_checkins_geojson():
-    """返回 GeoJSON FeatureCollection，坐标系 CGCS2000 / EPSG:4490"""
+async def get_checkins_geojson(hour: int | None = None):
+    """
+    返回 GeoJSON FeatureCollection，支持按小时筛选。
+    坐标系 CGCS2000 / EPSG:4490
+    """
     if pool is None:
         return {"error": "数据库连接池未初始化"}
 
     async with pool.acquire() as conn:
-        rows = await conn.fetch("""
-            SELECT id, platform, content, weight, post_time,
-                   ST_AsGeoJSON(geom)::json AS geojson
-            FROM social_checkins
-            ORDER BY id
-        """)
+        if hour is not None:
+            rows = await conn.fetch("""
+                SELECT id, platform, content, weight, post_time,
+                       ST_AsGeoJSON(geom)::json AS geojson
+                FROM social_checkins
+                WHERE EXTRACT(HOUR FROM post_time AT TIME ZONE 'Asia/Shanghai') = $1
+                ORDER BY id
+            """, hour)
+        else:
+            rows = await conn.fetch("""
+                SELECT id, platform, content, weight, post_time,
+                       ST_AsGeoJSON(geom)::json AS geojson
+                FROM social_checkins
+                ORDER BY id
+            """)
 
-    features = []
-    for row in rows:
-        geom = row["geojson"]
-        if isinstance(geom, str):
-            geom = json.loads(geom)
-        features.append({
-            "type": "Feature",
-            "geometry": geom,
-            "properties": {
-                "id": row["id"],
-                "platform": row["platform"],
-                "content": row["content"],
-                "weight": row["weight"],
-                "post_time": row["post_time"].isoformat() if row["post_time"] else None,
-            }
-        })
-
+    features = [_row_to_feature(row) for row in rows]
     return {"type": "FeatureCollection", "features": features}
 
 
-# ─── 健康检查（可选） ────────────────────────────────────────
+# ─── 场所查询接口 ────────────────────────────────────────────
+@app.get("/api/venues")
+async def get_venues(category: str | None = None, lng: float | None = None,
+                     lat: float | None = None, radius_m: int = 1000):
+    """
+    查询夜间消费场所。
+    参数：
+      category — 按类型筛选（烧烤/酒吧/KTV/夜市/深夜食堂）
+      lng, lat — 中心坐标，配合 radius_m 做周边搜索
+      radius_m — 搜索半径（米），默认 1000
+    """
+    if pool is None:
+        return {"error": "数据库连接池未初始化"}
+
+    async with pool.acquire() as conn:
+        if lng is not None and lat is not None:
+            # 空间周边搜索：CGCS2000 下直接用 geography 做米级缓冲区
+            rows = await conn.fetch("""
+                SELECT id, name, category, address, open_time, close_time,
+                       avg_price, rating,
+                       ST_AsText(geom) AS geom_wkt,
+                       ST_Distance(geom::geography, ST_SetSRID(ST_MakePoint($1, $2), 4490)::geography)::int AS dist_m
+                FROM night_venues
+                WHERE ST_DWithin(geom::geography, ST_SetSRID(ST_MakePoint($1, $2), 4490)::geography, $3)
+                  AND ($4::varchar IS NULL OR category = $4)
+                ORDER BY dist_m
+            """, lng, lat, radius_m, category)
+        else:
+            rows = await conn.fetch("""
+                SELECT id, name, category, address, open_time, close_time,
+                       avg_price, rating,
+                       ST_AsText(geom) AS geom_wkt
+                FROM night_venues
+                WHERE ($1::varchar IS NULL OR category = $1)
+                ORDER BY id
+            """, category)
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        results.append({
+            "id": row["id"],
+            "name": row["name"],
+            "category": row["category"],
+            "address": row["address"],
+            "open_time": str(row["open_time"]) if row["open_time"] else None,
+            "close_time": str(row["close_time"]) if row["close_time"] else None,
+            "avg_price": row["avg_price"],
+            "rating": float(row["rating"]) if row["rating"] else None,
+            "geom_wkt": row["geom_wkt"],
+            "dist_m": row["dist_m"] if "dist_m" in row.keys() else None,
+        })
+
+    return {"total": len(results), "venues": results}
+
+
+# ─── 健康检查 ────────────────────────────────────────────────
 @app.get("/api/health")
 async def health():
     """简单的健康检查端点"""
